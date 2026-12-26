@@ -1,4 +1,4 @@
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use colored::Colorize;
 use klafs_api::{
@@ -1249,7 +1249,9 @@ async fn resolve_sauna_id(
             );
             return Ok(sauna.id.clone());
         } else if saunas.is_empty() {
-            bail!("No saunas found on this account. Make sure your sauna is registered in the Klafs app.");
+            bail!(
+                "No saunas found on this account. Make sure your sauna is registered in the Klafs app."
+            );
         } else {
             bail!(
                 "Multiple saunas found ({}). Use --sauna-id or set a default with 'sauna config --sauna-id <ID>'.\nRun 'sauna saunas' to list them.",

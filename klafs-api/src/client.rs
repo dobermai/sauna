@@ -902,12 +902,12 @@ impl KlafsClient {
         Self::validate_sauna_id(sauna_id)?;
 
         // Validate brightness if provided
-        if let Some(b) = brightness {
-            if !(1..=10).contains(&b) {
-                return Err(KlafsError::InvalidParameter {
-                    message: format!("Brightness must be between 1 and 10, got {}", b),
-                });
-            }
+        if let Some(b) = brightness
+            && !(1..=10).contains(&b)
+        {
+            return Err(KlafsError::InvalidParameter {
+                message: format!("Brightness must be between 1 and 10, got {}", b),
+            });
         }
 
         let light_name = match light_type {
@@ -1155,10 +1155,10 @@ impl KlafsClient {
         ];
 
         for key in keys {
-            if let Some(value) = json.get(key).and_then(|v| v.as_str()) {
-                if !value.is_empty() {
-                    return value.to_string();
-                }
+            if let Some(value) = json.get(key).and_then(|v| v.as_str())
+                && !value.is_empty()
+            {
+                return value.to_string();
             }
         }
 
@@ -1245,10 +1245,10 @@ impl KlafsClient {
                     Some(name)
                 };
 
-                if let (Some(id), Some(name)) = (id, name) {
-                    if !name.is_empty() {
-                        saunas.push(SaunaInfo { id, name });
-                    }
+                if let (Some(id), Some(name)) = (id, name)
+                    && !name.is_empty()
+                {
+                    saunas.push(SaunaInfo { id, name });
                 }
             }
         }
@@ -1266,13 +1266,13 @@ impl KlafsClient {
         ];
 
         for selector_str in label_selectors {
-            if let Ok(selector) = Selector::parse(selector_str) {
-                if let Some(element) = row.select(&selector).next() {
-                    let text = element.text().collect::<String>();
-                    let text = text.trim();
-                    if !text.is_empty() && !Self::is_guid(text) {
-                        return Some(text.to_string());
-                    }
+            if let Ok(selector) = Selector::parse(selector_str)
+                && let Some(element) = row.select(&selector).next()
+            {
+                let text = element.text().collect::<String>();
+                let text = text.trim();
+                if !text.is_empty() && !Self::is_guid(text) {
+                    return Some(text.to_string());
                 }
             }
         }
@@ -1358,12 +1358,11 @@ impl KlafsClient {
                 .value()
                 .attr("name")
                 .or_else(|| element.value().attr("id"));
-            if let Some(name) = name_or_id {
-                if name.to_lowercase().contains("requestverificationtoken") {
-                    if let Some(value) = element.value().attr("value") {
-                        return Ok(value.to_string());
-                    }
-                }
+            if let Some(name) = name_or_id
+                && name.to_lowercase().contains("requestverificationtoken")
+                && let Some(value) = element.value().attr("value")
+            {
+                return Ok(value.to_string());
             }
         }
 
@@ -1373,12 +1372,11 @@ impl KlafsClient {
                 .value()
                 .attr("name")
                 .or_else(|| element.value().attr("id"));
-            if let Some(name) = name_or_id {
-                if name.to_lowercase().contains("requestverificationtoken") {
-                    if let Some(value) = element.value().attr("content") {
-                        return Ok(value.to_string());
-                    }
-                }
+            if let Some(name) = name_or_id
+                && name.to_lowercase().contains("requestverificationtoken")
+                && let Some(value) = element.value().attr("content")
+            {
+                return Ok(value.to_string());
             }
         }
 
@@ -1389,12 +1387,11 @@ impl KlafsClient {
         ];
 
         for pattern in patterns {
-            if let Ok(regex) = regex_lite::Regex::new(pattern) {
-                if let Some(captures) = regex.captures(html) {
-                    if let Some(value) = captures.get(1) {
-                        return Ok(value.as_str().to_string());
-                    }
-                }
+            if let Ok(regex) = regex_lite::Regex::new(pattern)
+                && let Some(captures) = regex.captures(html)
+                && let Some(value) = captures.get(1)
+            {
+                return Ok(value.as_str().to_string());
             }
         }
 

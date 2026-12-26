@@ -3,6 +3,7 @@ name = "sauna"
 description = "CLI tool for controlling Klafs saunas"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
@@ -26,12 +27,12 @@ serde.workspace = true
 serde_json.workspace = true
 
 # Config file handling
-directories = "5"
-toml = "0.8"
+directories = "6"
+toml = "1"
 
 # Secure credential storage
 keyring.workspace = true
 
 # Password input
-rpassword = "7"
+rpassword = "8"
 

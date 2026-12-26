@@ -1,4 +1,4 @@
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -30,24 +30,19 @@ impl Profile {
         }
 
         // Validate temperature based on mode
-        match mode_lower.as_str() {
-            "sauna" => {
-                if !(10..=100).contains(&temperature) {
-                    bail!(
-                        "Sauna temperature must be between 10 and 100°C, got {}",
-                        temperature
-                    );
-                }
-            }
-            "sanarium" => {
-                if !(40..=75).contains(&temperature) {
-                    bail!(
-                        "Sanarium temperature must be between 40 and 75°C, got {}",
-                        temperature
-                    );
-                }
-            }
-            _ => {}
+        let (label, range) = if mode_lower == "sanarium" {
+            ("Sanarium", 40..=75)
+        } else {
+            ("Sauna", 10..=100)
+        };
+        if !range.contains(&temperature) {
+            bail!(
+                "{} temperature must be between {} and {}°C, got {}",
+                label,
+                range.start(),
+                range.end(),
+                temperature
+            );
         }
 
         // Validate humidity (only valid for sanarium)

@@ -1,10 +1,11 @@
 [workspace]
-resolver = "2"
+resolver = "3"
 members = ["klafs-api", "sauna"]
 
 [workspace.package]
 version = "0.1.7"
-edition = "2021"
+edition = "2024"
+rust-version = "1.101"
 authors = ["Dominik Obermaier <dobermai@users.noreply.github.com>"]
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/dobermai/sauna"
@@ -14,7 +15,7 @@ repository = "https://github.com/dobermai/sauna"
 tokio = { version = "1", features = ["full"] }
 
 # HTTP client (rustls for cross-platform builds without OpenSSL)
-reqwest = { version = "0.12", default-features = false, features = ["json", "cookies", "rustls-tls"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "form", "cookies", "rustls"] }
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
@@ -28,16 +29,16 @@ anyhow = "1"
 # CLI
 clap = { version = "4", features = ["derive"] }
 
-# Credentials storage (apple-native for macOS keychain, linux-native for Linux secret service)
-keyring = { version = "3", features = ["apple-native", "linux-native"] }
+# Credentials storage. The default "v1" feature selects the persistent native store on each
+# platform: macOS Keychain, Windows Credential Manager, Linux Secret Service.
+keyring = "4"
 
 # Output formatting
-colored = "2"
+colored = "3"
 
 # Logging and tracing
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
-tracing-appender = "0.2"
 
 # Time handling
 chrono = { version = "0.4", features = ["serde"] }

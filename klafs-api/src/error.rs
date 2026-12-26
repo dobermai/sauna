@@ -8,7 +8,9 @@ pub enum KlafsError {
     AuthenticationFailed { message: String },
 
     /// Account is locked after too many failed attempts
-    #[error("Account locked: Klafs locks accounts after 3 failed login attempts. Please wait or contact support.")]
+    #[error(
+        "Account locked: Klafs locks accounts after 3 failed login attempts. Please wait or contact support."
+    )]
     AccountLocked,
 
     /// Session expired or invalid

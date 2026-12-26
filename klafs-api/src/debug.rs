@@ -4,8 +4,8 @@
 //! traffic for debugging purposes.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 use tokio::sync::RwLock;
 use tracing::{debug, trace};
@@ -242,14 +242,14 @@ impl HttpDebugger {
         }
 
         // Capture body
-        if self.config.log_bodies {
-            if let Some(body) = body {
-                entry.request_body = Some(if self.config.redact_sensitive {
-                    self.redact_body(body)
-                } else {
-                    body.to_string()
-                });
-            }
+        if self.config.log_bodies
+            && let Some(body) = body
+        {
+            entry.request_body = Some(if self.config.redact_sensitive {
+                self.redact_body(body)
+            } else {
+                body.to_string()
+            });
         }
 
         let request_id = entry.request_id.clone();
@@ -297,14 +297,14 @@ impl HttpDebugger {
             }
 
             // Capture response body (with redaction if enabled)
-            if self.config.log_bodies {
-                if let Some(body) = body {
-                    entry.response_body = Some(if self.config.redact_sensitive {
-                        self.redact_body(body)
-                    } else {
-                        body.to_string()
-                    });
-                }
+            if self.config.log_bodies
+                && let Some(body) = body
+            {
+                entry.response_body = Some(if self.config.redact_sensitive {
+                    self.redact_body(body)
+                } else {
+                    body.to_string()
+                });
             }
 
             if self.is_enabled() {
@@ -318,10 +318,10 @@ impl HttpDebugger {
             }
 
             // Write to file if configured
-            if let Some(ref path) = self.config.log_file {
-                if let Err(e) = self.write_to_file(path, &entry.format()).await {
-                    tracing::warn!("Failed to write debug log to file: {}", e);
-                }
+            if let Some(ref path) = self.config.log_file
+                && let Err(e) = self.write_to_file(path, &entry.format()).await
+            {
+                tracing::warn!("Failed to write debug log to file: {}", e);
             }
         }
     }
