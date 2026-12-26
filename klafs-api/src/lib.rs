@@ -69,7 +69,7 @@ pub mod debug;
 mod error;
 mod models;
 
-pub use client::{ClientConfig, KlafsClient, DEFAULT_BASE_URL};
+pub use client::{ClientConfig, DEFAULT_BASE_URL, KlafsClient};
 pub use debug::DebugConfig;
 pub use error::{KlafsError, Result};
 pub use models::{LightType, OpStatus, SaunaInfo, SaunaMode, SaunaStatus, StatusCode};

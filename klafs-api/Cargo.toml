@@ -3,6 +3,7 @@ name = "klafs-api"
 description = "Rust client library for the Klafs sauna control API"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
@@ -21,10 +22,7 @@ tracing.workspace = true
 chrono.workspace = true
 
 # For scraping verification token from HTML
-scraper = "0.22"
-
-# Cookie handling
-cookie_store = "0.21"
+scraper = "0.29"
 
 # Lightweight regex for GUID extraction
 regex-lite = "0.1"
