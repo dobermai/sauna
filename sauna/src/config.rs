@@ -7,9 +7,9 @@ const APP_NAME: &str = "klafs";
 const KEYRING_SERVICE: &str = "klafs-cli";
 
 /// Configuration stored in the config file
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
-    /// Email/username for the Klafs account
+    /// Username for the Klafs account (not the email address)
     pub username: Option<String>,
 
     /// Default sauna ID to use
@@ -18,6 +18,10 @@ pub struct Config {
     /// Auto-select sauna if only one is registered (default: true)
     #[serde(default = "default_true")]
     pub auto_select_sauna: bool,
+
+    /// Klafs rejected the stored password, so it must not be sent again
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub password_rejected: bool,
 }
 
 fn default_true() -> bool {
@@ -30,6 +34,7 @@ impl Default for Config {
             username: None,
             sauna_id: None,
             auto_select_sauna: true,
+            password_rejected: false,
         }
     }
 }
@@ -133,6 +138,18 @@ impl Config {
             Ok(pin) => Ok(Some(pin)),
             Err(keyring::Error::NoEntry) => Ok(None),
             Err(e) => Err(e).context("Failed to retrieve PIN from keyring"),
+        }
+    }
+    /// Delete the PIN from the system keyring
+    pub fn delete_pin(sauna_id: &str) -> Result<()> {
+        let key = format!("pin:{}", sauna_id);
+        let entry =
+            keyring::Entry::new(KEYRING_SERVICE, &key).context("Failed to create keyring entry")?;
+
+        match entry.delete_credential() {
+            Ok(()) => Ok(()),
+            Err(keyring::Error::NoEntry) => Ok(()), // Already deleted
+            Err(e) => Err(e).context("Failed to delete PIN from keyring"),
         }
     }
 }

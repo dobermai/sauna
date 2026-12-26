@@ -36,3 +36,5 @@ keyring.workspace = true
 # Password input
 rpassword = "8"
 
+[dev-dependencies]
+wiremock.workspace = true

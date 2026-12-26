@@ -18,10 +18,12 @@
 Run one of the following commands depending on the type of release:
 
 ```bash
-cargo release patch  # 0.1.0 -> 0.1.1 (bug fixes)
-cargo release minor  # 0.1.0 -> 0.2.0 (new features)
-cargo release major  # 0.1.0 -> 1.0.0 (breaking changes)
+cargo release patch --execute  # 0.1.0 -> 0.1.1 (bug fixes, new features)
+cargo release minor --execute  # 0.1.0 -> 0.2.0 (breaking changes)
+cargo release major --execute  # 0.1.0 -> 1.0.0 (first stable version)
 ```
+
+Before 1.0, Cargo treats a new minor version as incompatible, so breaking changes to `klafs-api` need `minor`.
 
 This automatically:
 1. Bumps the version in `Cargo.toml`
@@ -38,16 +40,10 @@ GitHub Actions then:
 
 ### Dry Run
 
-Dry-run is the default. To preview what will happen:
+Without `--execute`, nothing is changed. To preview what will happen:
 
 ```bash
 cargo release patch
-```
-
-To actually execute the release:
-
-```bash
-cargo release patch --execute
 ```
 
 ### What Gets Published

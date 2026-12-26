@@ -1,16 +1,19 @@
 use std::sync::Arc;
 
 use reqwest::cookie::{CookieStore, Jar};
-use reqwest::{Client, Url};
+use reqwest::{Client, RequestBuilder, Url};
 use scraper::{Html, Selector};
-use tracing::{debug, info, instrument, warn};
+use serde::Serialize;
+use tracing::{debug, info, instrument};
 
 use crate::debug::{DebugConfig, HttpDebugger, Timer};
 use crate::error::{KlafsError, Result};
 use crate::models::{
-    LightChangeRequest, LightType, PowerControlRequest, SaunaInfo, SaunaMode, SaunaStatus,
-    SetHumidityRequest, SetModeRequest, SetSelectedTimeRequest, SetTemperatureRequest,
+    LightChangeRequest, LightType, PowerControlRequest, SaunaInfo, SaunaMode, SaunaSettings,
+    SaunaStatus, SetHumidityRequest, SetModeRequest, SetSelectedTimeRequest, SetTemperatureRequest,
+    StopCabinRequest,
 };
+use crate::response::{Response, is_account_locked};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Validation Helpers
@@ -81,25 +84,24 @@ impl ClientConfig {
 /// #[tokio::main]
 /// async fn main() -> Result<(), Box<dyn std::error::Error>> {
 ///     let client = KlafsClient::new()?;
-///     client.login("user@example.com", "password").await?;
+///     client.login("your_username", "password").await?;
 ///
 ///     let status = client.get_status("sauna-uuid").await?;
-///     println!("Temperature: {}°C", status.current_temperature);
+///     println!("Target temperature: {}°C", status.target_temperature());
 ///     Ok(())
 /// }
 /// ```
 pub struct KlafsClient {
     client: Client,
     cookie_jar: Arc<Jar>,
-    base_url: String,
-    verification_token: std::sync::RwLock<Option<String>>,
+    base_url: Url,
     debugger: Arc<HttpDebugger>,
 }
 
 impl std::fmt::Debug for KlafsClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("KlafsClient")
-            .field("base_url", &self.base_url)
+            .field("base_url", &self.base_url.as_str())
             .field("is_logged_in", &self.is_logged_in())
             .finish()
     }
@@ -112,7 +114,18 @@ impl KlafsClient {
     }
 
     /// Create a new Klafs client with custom configuration
+    ///
+    /// # Errors
+    ///
+    /// Returns `KlafsError::InvalidParameter` if the base URL is not a valid URL.
     pub fn with_config(config: ClientConfig) -> Result<Self> {
+        let base_url =
+            config
+                .base_url
+                .parse::<Url>()
+                .map_err(|e| KlafsError::InvalidParameter {
+                    message: format!("Invalid base URL '{}': {}", config.base_url, e),
+                })?;
         let cookie_jar = Arc::new(Jar::default());
 
         // Build default headers - X-Requested-With is required for ASP.NET AJAX requests
@@ -132,8 +145,7 @@ impl KlafsClient {
         Ok(Self {
             client,
             cookie_jar,
-            base_url: config.base_url,
-            verification_token: std::sync::RwLock::new(None),
+            base_url,
             debugger: Arc::new(HttpDebugger::new(config.debug)),
         })
     }
@@ -153,6 +165,63 @@ impl KlafsClient {
         self.debugger.disable();
     }
 
+    fn url(&self, path: &str) -> String {
+        format!("{}{}", self.base_url.as_str().trim_end_matches('/'), path)
+    }
+
+    /// Send a request and read the whole response, recording both for debugging
+    async fn execute(&self, request: RequestBuilder) -> Result<Response> {
+        let request = request.build()?;
+        let body = request
+            .body()
+            .and_then(|body| body.as_bytes())
+            .map(|bytes| String::from_utf8_lossy(bytes).into_owned());
+        let request_id = self
+            .debugger
+            .log_request(
+                request.method().as_str(),
+                request.url().as_str(),
+                request.headers(),
+                body.as_deref(),
+            )
+            .await;
+
+        let timer = Timer::start();
+        let result = async {
+            let response = self.client.execute(request).await?;
+            let status = response.status();
+            let headers = response.headers().clone();
+            Ok::<_, reqwest::Error>((status, headers, response.text().await?))
+        }
+        .await;
+
+        match result {
+            Ok((status, headers, body)) => {
+                self.debugger
+                    .log_response(
+                        &request_id,
+                        status.as_u16(),
+                        &headers,
+                        Some(&body),
+                        timer.elapsed_ms(),
+                    )
+                    .await;
+                Ok(Response { status, body })
+            }
+            Err(e) => {
+                self.debugger.log_error(&request_id, &e.to_string()).await;
+                Err(e.into())
+            }
+        }
+    }
+
+    /// Send a command and require the server to confirm it
+    async fn post_command<T: Serialize>(&self, path: &str, request: &T) -> Result<()> {
+        self.execute(self.client.post(self.url(path)).json(request))
+            .await?
+            .check_command()
+    }
+
     /// Login to the Klafs API
     ///
     /// This authenticates with the Klafs server and establishes a session.
@@ -160,156 +229,65 @@ impl KlafsClient {
     ///
     /// # Arguments
     ///
-    /// * `username` - Email address for the Klafs account
+    /// * `username` - Username for the Klafs account (not the email address)
     /// * `password` - Password for the Klafs account
     ///
     /// # Errors
     ///
     /// Returns `KlafsError::AuthenticationFailed` if credentials are invalid.
-    /// Returns `KlafsError::AccountLocked` if too many failed attempts.
+    /// Returns `KlafsError::AccountLocked` if the server says the account is locked.
     ///
     /// # Warning
     ///
-    /// Klafs locks accounts after 3 failed login attempts!
+    /// Klafs locks accounts after 3 failed login attempts! Do not retry after
+    /// `AuthenticationFailed` without new credentials.
     #[instrument(skip(self, password), fields(username = %username))]
     pub async fn login(&self, username: &str, password: &str) -> Result<()> {
         info!("Logging in as {}", username);
-        let timer = Timer::start();
+        let login_url = self.url("/Account/Login");
 
-        // First, get the login page to extract any CSRF tokens
-        let login_page_url = format!("{}/Account/Login", self.base_url);
-
-        let request_id = self
-            .debugger
-            .log_request(
-                "GET",
-                &login_page_url,
-                &reqwest::header::HeaderMap::new(),
-                None,
-            )
-            .await;
-
-        let login_page_response = self.client.get(&login_page_url).send().await?;
-
-        let status_code = login_page_response.status();
-        let headers = login_page_response.headers().clone();
-        let login_page_html = login_page_response.text().await?;
-
-        self.debugger
-            .log_response(
-                &request_id,
-                status_code.as_u16(),
-                &headers,
-                Some(&login_page_html),
-                timer.elapsed_ms(),
-            )
-            .await;
-
-        if !status_code.is_success() {
-            return Err(KlafsError::ApiError {
-                status_code: status_code.as_u16(),
-                message: "Failed to load login page".to_string(),
-            });
+        let login_page = self.execute(self.client.get(&login_url)).await?;
+        if !login_page.status.is_success() {
+            return Err(login_page.http_error());
         }
 
-        // Extract the verification token from the login form (optional - KLAFS may not require it)
-        let token = self.extract_verification_token(&login_page_html).ok();
-        if token.is_some() {
-            debug!("Extracted verification token");
-        } else {
-            debug!("No verification token found in login form (may not be required)");
-        }
-
-        // Submit the login form
-        let login_url = format!("{}/Account/Login", self.base_url);
-
-        // Build form parameters
-        let mut form_params: Vec<(&str, &str)> = vec![
+        let mut form_params = vec![
             ("UserName", username),
             ("Password", password),
             ("RememberMe", "false"),
         ];
-        if let Some(ref t) = token {
-            form_params.push(("__RequestVerificationToken", t.as_str()));
+        // The token is optional - Klafs may not require it
+        let token = self.extract_verification_token(&login_page.body).ok();
+        if let Some(ref token) = token {
+            form_params.push(("__RequestVerificationToken", token));
         }
 
-        let form_body = form_params
-            .iter()
-            .map(|(k, v)| format!("{}={}", k, urlencoding::encode(v)))
-            .collect::<Vec<_>>()
-            .join("&");
-
-        let timer = Timer::start();
-        let request_id = self
-            .debugger
-            .log_request(
-                "POST",
-                &login_url,
-                &reqwest::header::HeaderMap::new(),
-                Some(&form_body),
-            )
-            .await;
-
+        let previous_cookie = self.auth_cookie();
         let response = self
-            .client
-            .post(&login_url)
-            .form(&form_params)
-            .send()
+            .execute(self.client.post(&login_url).form(&form_params))
             .await?;
 
-        let status = response.status();
-        let headers = response.headers().clone();
-        let response_text = response.text().await?;
-
-        self.debugger
-            .log_response(
-                &request_id,
-                status.as_u16(),
-                &headers,
-                Some(&response_text),
-                timer.elapsed_ms(),
-            )
-            .await;
-
-        // Check for error indicators in response
-        if response_text.contains("Sicherheitskontrolle")
-            || response_text.contains("security check")
-        {
-            warn!("Account may be locked due to security check");
-            return Err(KlafsError::AccountLocked);
+        if let Some(message) = response.login_rejection() {
+            return Err(if is_account_locked(&message) {
+                KlafsError::AccountLocked
+            } else {
+                KlafsError::AuthenticationFailed { message }
+            });
+        }
+        if !response.status.is_success() {
+            return Err(response.http_error());
         }
 
-        if response_text.contains("Invalid login") || response_text.contains("Ungültige Anmeldung")
-        {
+        // A cookie left over from an earlier login does not prove that this one worked
+        let cookie = self.auth_cookie();
+        if cookie.is_none() || cookie == previous_cookie {
             return Err(KlafsError::AuthenticationFailed {
-                message: "Invalid username or password".to_string(),
+                message: "No authentication cookie received".to_string(),
             });
         }
 
-        // Check if we got redirected to the dashboard (successful login)
-        // or stayed on the login page (failed login)
-        if status.is_success() || status.is_redirection() {
-            // Try to extract a new verification token for subsequent requests
-            if let Ok(new_token) = self.extract_verification_token(&response_text) {
-                let mut token_guard = self.verification_token.write().unwrap();
-                *token_guard = Some(new_token);
-            }
-
-            // Verify we actually got a session cookie
-            if !self.has_auth_cookie(&headers) {
-                return Err(KlafsError::AuthenticationFailed {
-                    message: "No authentication cookie received".to_string(),
-                });
-            }
-
-            info!("Login successful");
-            Ok(())
-        } else {
-            Err(KlafsError::ApiError {
-                status_code: status.as_u16(),
-                message: format!("Login failed with status {}", status),
-            })
-        }
+        info!("Login successful");
+        Ok(())
     }
 
     /// Get the current status of a sauna
@@ -317,118 +295,36 @@ impl KlafsClient {
     pub async fn get_status(&self, sauna_id: &str) -> Result<SaunaStatus> {
         Self::validate_sauna_id(sauna_id)?;
         debug!("Getting status for sauna {}", sauna_id);
-        let timer = Timer::start();
 
-        let url = format!("{}/SaunaApp/GetData?id={}", self.base_url, sauna_id);
+        let url = self.url(&format!("/SaunaApp/GetData?id={}", sauna_id));
+        let json = self.execute(self.client.get(url)).await?.check_json()?;
+        let status: SaunaStatus = serde_json::from_value(json)?;
 
-        let request_id = self
-            .debugger
-            .log_request("GET", &url, &reqwest::header::HeaderMap::new(), None)
-            .await;
-
-        let response = self.client.get(&url).send().await?;
-
-        let status = response.status();
-        let headers = response.headers().clone();
-
-        if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
-            return Err(KlafsError::SessionExpired);
-        }
-
-        let response_text = response.text().await?;
-
-        self.debugger
-            .log_response(
-                &request_id,
-                status.as_u16(),
-                &headers,
-                Some(&response_text),
-                timer.elapsed_ms(),
-            )
-            .await;
-
-        if !status.is_success() {
-            return Err(KlafsError::ApiError {
-                status_code: status.as_u16(),
-                message: response_text,
-            });
-        }
-
-        let sauna_status: SaunaStatus = serde_json::from_str(&response_text)?;
-
-        if sauna_status.login_required {
-            return Err(KlafsError::SessionExpired);
-        }
-
-        if !sauna_status.success {
-            let message = if !sauna_status.error_message.is_empty() {
-                sauna_status.error_message.clone()
-            } else if !sauna_status.error_message_header.is_empty() {
-                sauna_status.error_message_header.clone()
-            } else if let Some(status_message) = sauna_status.status_message.as_ref() {
-                status_message.clone()
-            } else {
-                "Unknown error".to_string()
-            };
-            return Err(KlafsError::ApiError {
-                status_code: status.as_u16(),
-                message,
+        if !status.sauna_id.eq_ignore_ascii_case(sauna_id) {
+            return Err(KlafsError::UnexpectedResponse {
+                message: format!("Klafs sent the status of sauna {}", status.sauna_id),
             });
         }
 
         debug!(
             "Sauna {} status: connected={}, powered={}",
-            sauna_id, sauna_status.is_connected, sauna_status.is_powered_on
+            sauna_id, status.is_connected, status.is_powered_on
         );
-
-        Ok(sauna_status)
+        Ok(status)
     }
 
     /// List all saunas registered to the account
     #[instrument(skip(self))]
     pub async fn list_saunas(&self) -> Result<Vec<SaunaInfo>> {
         debug!("Fetching list of saunas");
-        let timer = Timer::start();
 
-        let url = format!("{}/SaunaApp/ChangeSettings", self.base_url);
-
-        let request_id = self
-            .debugger
-            .log_request("GET", &url, &reqwest::header::HeaderMap::new(), None)
-            .await;
-
-        let response = self.client.get(&url).send().await?;
-
-        let status = response.status();
-        let headers = response.headers().clone();
-
-        if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
-            return Err(KlafsError::SessionExpired);
-        }
-
-        let html = response.text().await?;
-
-        self.debugger
-            .log_response(
-                &request_id,
-                status.as_u16(),
-                &headers,
-                Some(&html),
-                timer.elapsed_ms(),
-            )
-            .await;
-
-        if !status.is_success() {
-            return Err(KlafsError::ApiError {
-                status_code: status.as_u16(),
-                message: html,
-            });
-        }
-
-        let saunas = self.extract_saunas_from_html(&html)?;
+        let response = self
+            .execute(self.client.get(self.url("/SaunaApp/ChangeSettings")))
+            .await?;
+        response.check_page()?;
+        let saunas = self.extract_saunas_from_html(&response.body)?;
 
         info!("Found {} sauna(s)", saunas.len());
-
         Ok(saunas)
     }
 
@@ -439,6 +335,11 @@ impl KlafsClient {
     /// * `sauna_id` - UUID of the sauna
     /// * `pin` - PIN code for power control
     /// * `schedule` - Optional (hour, minute) to schedule start instead of immediate
+    ///
+    /// # Errors
+    ///
+    /// Returns `KlafsError::SafetyCheckRequired` if nobody has done the safety check of the
+    /// cabin since the last session. Returns `KlafsError::InvalidPin` if the PIN is rejected.
     #[instrument(skip(self, pin), fields(sauna_id = %sauna_id))]
     pub async fn power_on(
         &self,
@@ -446,88 +347,34 @@ impl KlafsClient {
         pin: &str,
         schedule: Option<(i32, i32)>,
     ) -> Result<()> {
-        // Validate sauna ID format
         Self::validate_sauna_id(sauna_id)?;
-
-        // Validate PIN format
         Self::validate_pin(pin)?;
 
-        let (time_selected, sel_hour, sel_min) = match schedule {
-            Some((hour, minute)) => {
-                // Validate schedule time
-                Self::validate_hour(hour)?;
-                Self::validate_minute(minute)?;
-                info!(
-                    "Scheduling sauna {} to start at {:02}:{:02}",
-                    sauna_id, hour, minute
-                );
-                // First set the scheduled time via SetSelectedTime endpoint
-                self.set_selected_time(sauna_id, Some((hour, minute)))
-                    .await?;
-                (true, hour, minute)
-            }
-            None => {
-                info!("Powering on sauna {} immediately", sauna_id);
-                // API requires all fields - use 0 for immediate start
-                (false, 0, 0)
-            }
-        };
-
-        let timer = Timer::start();
-        let url = format!("{}/SaunaApp/StartCabin", self.base_url);
-
-        let request = PowerControlRequest {
-            id: sauna_id.to_string(),
-            pin: pin.to_string(),
-            time_selected,
-            sel_hour,
-            sel_min,
-        };
-
-        let body = serde_json::to_string(&request)?;
-        let request_id = self
-            .debugger
-            .log_request(
-                "POST",
-                &url,
-                &reqwest::header::HeaderMap::new(),
-                Some(&body),
-            )
-            .await;
-
-        let response = self.client.post(&url).json(&request).send().await?;
-
-        let status = response.status();
-        let headers = response.headers().clone();
-        let response_text = response.text().await?;
-
-        self.debugger
-            .log_response(
-                &request_id,
-                status.as_u16(),
-                &headers,
-                Some(&response_text),
-                timer.elapsed_ms(),
-            )
-            .await;
-
-        if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
-            return Err(KlafsError::SessionExpired);
+        if let Some((hour, minute)) = schedule {
+            info!(
+                "Scheduling sauna {} to start at {:02}:{:02}",
+                sauna_id, hour, minute
+            );
+            self.set_selected_time(sauna_id, schedule).await?;
+        } else {
+            info!("Powering on sauna {} immediately", sauna_id);
         }
 
-        // Check for PIN errors
-        if response_text.contains("PIN") && response_text.contains("invalid") {
-            return Err(KlafsError::InvalidPin);
-        }
+        // The API requires all fields, also for an immediate start
+        let (sel_hour, sel_min) = schedule.unwrap_or((0, 0));
+        self.post_command(
+            "/SaunaApp/StartCabin",
+            &PowerControlRequest {
+                id: sauna_id.to_string(),
+                pin: pin.to_string(),
+                time_selected: schedule.is_some(),
+                sel_hour,
+                sel_min,
+            },
+        )
+        .await?;
 
-        self.check_response_status(status, &response_text)?;
-
-        match schedule {
-            Some((hour, minute)) => {
-                info!("Sauna {} scheduled for {:02}:{:02}", sauna_id, hour, minute)
-            }
-            None => info!("Sauna {} powered on", sauna_id),
-        }
+        info!("Sauna {} accepted the start", sauna_id);
         Ok(())
     }
 
@@ -542,52 +389,14 @@ impl KlafsClient {
     pub async fn power_off(&self, sauna_id: &str) -> Result<()> {
         Self::validate_sauna_id(sauna_id)?;
         info!("Powering off sauna {}", sauna_id);
-        let timer = Timer::start();
 
-        let url = format!("{}/SaunaApp/StopCabin", self.base_url);
-
-        // StopCabin uses a different request format - just the sauna ID
-        let request = serde_json::json!({
-            "id": sauna_id
-        });
-
-        let body = serde_json::to_string(&request)?;
-        let request_id = self
-            .debugger
-            .log_request(
-                "POST",
-                &url,
-                &reqwest::header::HeaderMap::new(),
-                Some(&body),
-            )
-            .await;
-
-        let response = self.client.post(&url).json(&request).send().await?;
-
-        let status = response.status();
-        let headers = response.headers().clone();
-        let response_text = response.text().await?;
-
-        self.debugger
-            .log_response(
-                &request_id,
-                status.as_u16(),
-                &headers,
-                Some(&response_text),
-                timer.elapsed_ms(),
-            )
-            .await;
-
-        if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
-            return Err(KlafsError::SessionExpired);
-        }
-
-        if !status.is_success() {
-            return Err(KlafsError::ApiError {
-                status_code: status.as_u16(),
-                message: response_text,
-            });
-        }
+        self.post_command(
+            "/SaunaApp/StopCabin",
+            &StopCabinRequest {
+                id: sauna_id.to_string(),
+            },
+        )
+        .await?;
 
         info!("Sauna {} powered off", sauna_id);
         Ok(())
@@ -602,50 +411,21 @@ impl KlafsClient {
     #[instrument(skip(self), fields(sauna_id = %sauna_id, mode = ?mode))]
     pub async fn set_mode(&self, sauna_id: &str, mode: SaunaMode) -> Result<()> {
         Self::validate_sauna_id(sauna_id)?;
-        info!("Setting mode to {:?} for sauna {}", mode, sauna_id);
-        let timer = Timer::start();
 
-        let url = format!("{}/SaunaApp/SetMode", self.base_url);
-
-        let request = SetModeRequest {
-            id: sauna_id.to_string(),
-            selected_mode: mode.into(),
-        };
-
-        let body = serde_json::to_string(&request)?;
-        let request_id = self
-            .debugger
-            .log_request(
-                "POST",
-                &url,
-                &reqwest::header::HeaderMap::new(),
-                Some(&body),
-            )
-            .await;
-
-        let response = self.client.post(&url).json(&request).send().await?;
-
-        let status = response.status();
-        let headers = response.headers().clone();
-        let response_text = response.text().await?;
-
-        self.debugger
-            .log_response(
-                &request_id,
-                status.as_u16(),
-                &headers,
-                Some(&response_text),
-                timer.elapsed_ms(),
-            )
-            .await;
-
-        self.check_response_status(status, &response_text)?;
+        self.post_command(
+            "/SaunaApp/SetMode",
+            &SetModeRequest {
+                id: sauna_id.to_string(),
+                selected_mode: mode.into(),
+            },
+        )
+        .await?;
 
         info!("Mode set to {:?}", mode);
         Ok(())
     }
 
-    /// Set the target temperature
+    /// Set the target temperature for the currently selected mode
     ///
     /// # Arguments
     ///
@@ -655,57 +435,14 @@ impl KlafsClient {
     ///   - Sanarium mode: 40-75°C
     #[instrument(skip(self), fields(sauna_id = %sauna_id, temperature = %temperature))]
     pub async fn set_temperature(&self, sauna_id: &str, temperature: i32) -> Result<()> {
-        Self::validate_sauna_id(sauna_id)?;
-        Self::validate_temperature(temperature)?;
-        let status = self.get_status(sauna_id).await?;
-        if status.sanarium_selected {
-            Self::validate_sanarium_temperature(temperature)?;
-        }
-
-        info!(
-            "Setting temperature to {}°C for sauna {}",
-            temperature, sauna_id
-        );
-        let timer = Timer::start();
-
-        let url = format!("{}/SaunaApp/ChangeTemperature", self.base_url);
-
-        let request = SetTemperatureRequest {
-            id: sauna_id.to_string(),
-            temperature,
-        };
-
-        let body = serde_json::to_string(&request)?;
-        let request_id = self
-            .debugger
-            .log_request(
-                "POST",
-                &url,
-                &reqwest::header::HeaderMap::new(),
-                Some(&body),
-            )
-            .await;
-
-        let response = self.client.post(&url).json(&request).send().await?;
-
-        let status = response.status();
-        let headers = response.headers().clone();
-        let response_text = response.text().await?;
-
-        self.debugger
-            .log_response(
-                &request_id,
-                status.as_u16(),
-                &headers,
-                Some(&response_text),
-                timer.elapsed_ms(),
-            )
-            .await;
-
-        self.check_response_status(status, &response_text)?;
-
-        info!("Temperature set to {}°C", temperature);
-        Ok(())
+        self.configure(
+            sauna_id,
+            &SaunaSettings {
+                temperature: Some(temperature),
+                ..Default::default()
+            },
+        )
+        .await
     }
 
     /// Set the humidity level (Sanarium mode only)
@@ -716,60 +453,14 @@ impl KlafsClient {
     /// * `level` - Humidity level (1-10)
     #[instrument(skip(self), fields(sauna_id = %sauna_id, level = %level))]
     pub async fn set_humidity(&self, sauna_id: &str, level: i32) -> Result<()> {
-        Self::validate_sauna_id(sauna_id)?;
-        Self::validate_humidity_level(level)?;
-
-        // Check that sauna is in Sanarium mode (humidity only works in Sanarium)
-        let status = self.get_status(sauna_id).await?;
-        if !status.sanarium_selected {
-            return Err(KlafsError::InvalidParameter {
-                message:
-                    "Humidity can only be set in Sanarium mode. Use 'set-mode sanarium' first."
-                        .to_string(),
-            });
-        }
-
-        info!("Setting humidity level to {} for sauna {}", level, sauna_id);
-        let timer = Timer::start();
-
-        let url = format!("{}/SaunaApp/ChangeHumLevel", self.base_url);
-
-        let request = SetHumidityRequest {
-            id: sauna_id.to_string(),
-            level,
-        };
-
-        let body = serde_json::to_string(&request)?;
-        let request_id = self
-            .debugger
-            .log_request(
-                "POST",
-                &url,
-                &reqwest::header::HeaderMap::new(),
-                Some(&body),
-            )
-            .await;
-
-        let response = self.client.post(&url).json(&request).send().await?;
-
-        let status = response.status();
-        let headers = response.headers().clone();
-        let response_text = response.text().await?;
-
-        self.debugger
-            .log_response(
-                &request_id,
-                status.as_u16(),
-                &headers,
-                Some(&response_text),
-                timer.elapsed_ms(),
-            )
-            .await;
-
-        self.check_response_status(status, &response_text)?;
-
-        info!("Humidity level set to {}", level);
-        Ok(())
+        self.configure(
+            sauna_id,
+            &SaunaSettings {
+                humidity_level: Some(level),
+                ..Default::default()
+            },
+        )
+        .await
     }
 
     /// Set the scheduled start time
@@ -796,61 +487,21 @@ impl KlafsClient {
     #[instrument(skip(self), fields(sauna_id = %sauna_id))]
     pub async fn set_selected_time(&self, sauna_id: &str, time: Option<(i32, i32)>) -> Result<()> {
         Self::validate_sauna_id(sauna_id)?;
+        if let Some(time) = time {
+            Self::validate_time(time)?;
+        }
 
-        let (time_set, hours, minutes) = match time {
-            Some((hour, minute)) => {
-                Self::validate_hour(hour)?;
-                Self::validate_minute(minute)?;
-                info!(
-                    "Setting scheduled time to {:02}:{:02} for sauna {}",
-                    hour, minute, sauna_id
-                );
-                (true, hour, minute)
-            }
-            None => {
-                info!("Clearing scheduled time for sauna {}", sauna_id);
-                (false, 0, 0)
-            }
-        };
-
-        let timer = Timer::start();
-        let url = format!("{}/SaunaApp/SetSelectedTime", self.base_url);
-
-        let request = SetSelectedTimeRequest {
-            id: sauna_id.to_string(),
-            time_set,
-            hours,
-            minutes,
-        };
-
-        let body = serde_json::to_string(&request)?;
-        let request_id = self
-            .debugger
-            .log_request(
-                "POST",
-                &url,
-                &reqwest::header::HeaderMap::new(),
-                Some(&body),
-            )
-            .await;
-
-        let response = self.client.post(&url).json(&request).send().await?;
-
-        let status = response.status();
-        let headers = response.headers().clone();
-        let response_text = response.text().await?;
-
-        self.debugger
-            .log_response(
-                &request_id,
-                status.as_u16(),
-                &headers,
-                Some(&response_text),
-                timer.elapsed_ms(),
-            )
-            .await;
-
-        self.check_response_status(status, &response_text)?;
+        let (hours, minutes) = time.unwrap_or((0, 0));
+        self.post_command(
+            "/SaunaApp/SetSelectedTime",
+            &SetSelectedTimeRequest {
+                id: sauna_id.to_string(),
+                time_set: time.is_some(),
+                hours,
+                minutes,
+            },
+        )
+        .await?;
 
         match time {
             Some((hour, minute)) => info!("Scheduled time set to {:02}:{:02}", hour, minute),
@@ -868,7 +519,7 @@ impl KlafsClient {
     /// * `brightness` - Brightness level (1-10), only used when turning on
     #[instrument(skip(self), fields(sauna_id = %sauna_id))]
     pub async fn set_light(&self, sauna_id: &str, on: bool, brightness: Option<i32>) -> Result<()> {
-        self.set_light_internal(sauna_id, LightType::Main, on, brightness, None)
+        self.set_light_internal(sauna_id, LightType::Main, on, brightness)
             .await
     }
 
@@ -886,86 +537,36 @@ impl KlafsClient {
         on: bool,
         brightness: Option<i32>,
     ) -> Result<()> {
-        self.set_light_internal(sauna_id, LightType::Sunset, on, brightness, None)
+        self.set_light_internal(sauna_id, LightType::Sunset, on, brightness)
             .await
     }
 
-    /// Internal method to control any light type
     async fn set_light_internal(
         &self,
         sauna_id: &str,
         light_type: LightType,
         on: bool,
         brightness: Option<i32>,
-        color: Option<i32>,
     ) -> Result<()> {
         Self::validate_sauna_id(sauna_id)?;
+        let brightness = brightness.unwrap_or(10);
+        validate_range!(brightness, 1, 10, "Brightness");
 
-        // Validate brightness if provided
-        if let Some(b) = brightness
-            && !(1..=10).contains(&b)
-        {
-            return Err(KlafsError::InvalidParameter {
-                message: format!("Brightness must be between 1 and 10, got {}", b),
-            });
-        }
-
-        let light_name = match light_type {
-            LightType::Main => "main light",
-            LightType::Color => "color light",
-            LightType::Sunset => "sunset",
-        };
-
-        info!(
-            "Setting {} to {} for sauna {}",
-            light_name,
-            if on { "on" } else { "off" },
-            sauna_id
-        );
-
-        let timer = Timer::start();
-        let url = format!("{}/SaunaApp/LightChange", self.base_url);
-
-        let request = LightChangeRequest {
-            id: sauna_id.to_string(),
-            light_id: light_type.into(),
-            on_off: on,
-            brightness: brightness.unwrap_or(10),
-            color: color.unwrap_or(0),
-        };
-
-        let body = serde_json::to_string(&request)?;
-        let request_id = self
-            .debugger
-            .log_request(
-                "POST",
-                &url,
-                &reqwest::header::HeaderMap::new(),
-                Some(&body),
-            )
-            .await;
-
-        let response = self.client.post(&url).json(&request).send().await?;
-
-        let status = response.status();
-        let headers = response.headers().clone();
-        let response_text = response.text().await?;
-
-        self.debugger
-            .log_response(
-                &request_id,
-                status.as_u16(),
-                &headers,
-                Some(&response_text),
-                timer.elapsed_ms(),
-            )
-            .await;
-
-        self.check_response_status(status, &response_text)?;
+        self.post_command(
+            "/SaunaApp/LightChange",
+            &LightChangeRequest {
+                id: sauna_id.to_string(),
+                light_id: light_type.into(),
+                on_off: on,
+                brightness,
+                color: 0,
+            },
+        )
+        .await?;
 
         info!(
-            "{} turned {} successfully",
-            light_name,
+            "{:?} light turned {}",
+            light_type,
             if on { "on" } else { "off" }
         );
         Ok(())
@@ -975,216 +576,106 @@ impl KlafsClient {
     // The API accepts the request and returns success, but the sauna doesn't
     // change its bathing time. This appears to be a server-side bug.
 
-    /// Configure multiple settings in a single API call
+    /// Change several settings at once
     ///
-    /// This uses the PostConfigChange endpoint to set multiple parameters at once.
-    /// Only the parameters that are `Some` will be included in the request.
+    /// All values are checked against the requested mode, or else the current one, before the
+    /// first is sent, so an invalid combination changes nothing. The server has no working
+    /// endpoint for a combined change, so the settings are then sent one by one: if the
+    /// connection fails in between, the earlier ones stay applied.
     ///
     /// # Arguments
     ///
     /// * `sauna_id` - UUID of the sauna
-    /// * `sauna_temperature` - Target temperature for sauna mode (10-100°C)
-    /// * `sanarium_temperature` - Target temperature for sanarium mode (40-75°C)
-    /// * `humidity_level` - Humidity level for sanarium mode (1-10)
-    /// * `hour` - Scheduled start hour (0-23)
-    /// * `minute` - Scheduled start minute (0-59)
+    /// * `settings` - The settings to change; `None` fields are left alone
     #[instrument(skip(self), fields(sauna_id = %sauna_id))]
-    pub async fn configure(
-        &self,
-        sauna_id: &str,
-        sauna_temperature: Option<i32>,
-        sanarium_temperature: Option<i32>,
-        humidity_level: Option<i32>,
-        hour: Option<i32>,
-        minute: Option<i32>,
-    ) -> Result<()> {
+    pub async fn configure(&self, sauna_id: &str, settings: &SaunaSettings) -> Result<()> {
         Self::validate_sauna_id(sauna_id)?;
+        let SaunaSettings {
+            mode,
+            temperature,
+            humidity_level,
+            start_time,
+        } = *settings;
 
-        // Validate parameters if provided
-        if let Some(temp) = sauna_temperature {
-            Self::validate_temperature(temp)?;
-        }
-        if let Some(temp) = sanarium_temperature {
-            Self::validate_sanarium_temperature(temp)?;
-        }
-        if let Some(level) = humidity_level {
-            Self::validate_humidity_level(level)?;
-        }
-        if let Some(h) = hour {
-            Self::validate_hour(h)?;
-        }
-        if let Some(m) = minute {
-            Self::validate_minute(m)?;
-        }
-
-        // Build info message
-        let mut changes = Vec::new();
-        if let Some(t) = sauna_temperature {
-            changes.push(format!("sauna_temp={}°C", t));
-        }
-        if let Some(t) = sanarium_temperature {
-            changes.push(format!("sanarium_temp={}°C", t));
-        }
-        if let Some(l) = humidity_level {
-            changes.push(format!("humidity={}", l));
-        }
-        if hour.is_some() || minute.is_some() {
-            changes.push(format!(
-                "time={:02}:{:02}",
-                hour.unwrap_or(0),
-                minute.unwrap_or(0)
-            ));
-        }
-
-        if changes.is_empty() {
+        if *settings == SaunaSettings::default() {
             return Err(KlafsError::InvalidParameter {
                 message: "No configuration changes specified".to_string(),
             });
         }
-
-        if sauna_temperature.is_some() && sanarium_temperature.is_some() {
-            return Err(KlafsError::InvalidParameter {
-                message: "Cannot set both sauna and sanarium temperatures in one call. Set the mode and call configure twice."
-                    .to_string(),
-            });
+        if let Some(temperature) = temperature {
+            Self::validate_temperature(temperature)?;
         }
-
-        if sanarium_temperature.is_some() {
-            let status = self.get_status(sauna_id).await?;
-            if !status.sanarium_selected {
+        if let Some(level) = humidity_level {
+            Self::validate_humidity_level(level)?;
+        }
+        if let Some(time) = start_time {
+            Self::validate_time(time)?;
+        }
+        if temperature.is_some() || humidity_level.is_some() {
+            // The status can lag behind a mode change, so do not read back a mode set here
+            let is_sanarium = match mode {
+                Some(mode) => mode == SaunaMode::Sanarium,
+                None => self.get_status(sauna_id).await?.sanarium_selected,
+            };
+            if let (Some(temperature), true) = (temperature, is_sanarium) {
+                Self::validate_sanarium_temperature(temperature)?;
+            }
+            if humidity_level.is_some() && !is_sanarium {
                 return Err(KlafsError::InvalidParameter {
-                    message: "Sanarium temperature can only be set when Sanarium mode is selected."
-                        .to_string(),
+                    message:
+                        "Humidity can only be set in Sanarium mode. Use 'set-mode sanarium' first."
+                            .to_string(),
                 });
             }
         }
 
-        info!("Configuring sauna {}: {}", sauna_id, changes.join(", "));
-
-        // Apply changes using individual endpoints
-        // Temperature change
-        if let Some(temp) = sauna_temperature {
-            self.set_temperature(sauna_id, temp).await?;
+        if let Some(mode) = mode {
+            self.set_mode(sauna_id, mode).await?;
         }
-
-        // Humidity change (only works in Sanarium mode - set_humidity checks this)
+        if let Some(temperature) = temperature {
+            self.post_command(
+                "/SaunaApp/ChangeTemperature",
+                &SetTemperatureRequest {
+                    id: sauna_id.to_string(),
+                    temperature,
+                },
+            )
+            .await?;
+            info!("Temperature set to {}°C", temperature);
+        }
         if let Some(level) = humidity_level {
-            self.set_humidity(sauna_id, level).await?;
+            self.post_command(
+                "/SaunaApp/ChangeHumLevel",
+                &SetHumidityRequest {
+                    id: sauna_id.to_string(),
+                    level,
+                },
+            )
+            .await?;
+            info!("Humidity level set to {}", level);
         }
-
-        if let Some(temp) = sanarium_temperature {
-            self.set_temperature(sauna_id, temp).await?;
+        if start_time.is_some() {
+            self.set_selected_time(sauna_id, start_time).await?;
         }
-
-        // Time change
-        if hour.is_some() || minute.is_some() {
-            let h = hour.unwrap_or(0);
-            let m = minute.unwrap_or(0);
-            self.set_selected_time(sauna_id, Some((h, m))).await?;
-        }
-
-        info!("Configuration applied successfully");
         Ok(())
     }
 
-    /// Check if the client has an active session
+    /// Check if the client has a session cookie from a successful login
+    ///
+    /// The server may have expired the session in the meantime.
     pub fn is_logged_in(&self) -> bool {
-        let base_url: Url = self.base_url.parse().expect("Invalid base URL");
-        self.cookie_jar.cookies(&base_url).is_some()
+        self.auth_cookie().is_some()
     }
 
-    /// Helper to check response status and convert to errors
-    fn check_response_status(
-        &self,
-        status: reqwest::StatusCode,
-        response_text: &str,
-    ) -> Result<()> {
-        if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
-            return Err(KlafsError::SessionExpired);
-        }
-
-        if !status.is_success() {
-            return Err(KlafsError::ApiError {
-                status_code: status.as_u16(),
-                message: response_text.to_string(),
-            });
-        }
-
-        self.check_api_success(status, response_text)?;
-
-        Ok(())
-    }
-
-    fn check_api_success(&self, status: reqwest::StatusCode, response_text: &str) -> Result<()> {
-        let json = match serde_json::from_str::<serde_json::Value>(response_text) {
-            Ok(json) => json,
-            Err(_) => return Ok(()),
-        };
-
-        if json
-            .get("loginRequired")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false)
-        {
-            return Err(KlafsError::SessionExpired);
-        }
-
-        let success = json
-            .get("success")
-            .and_then(|v| v.as_bool())
-            .or_else(|| json.get("Success").and_then(|v| v.as_bool()));
-
-        if success == Some(false) {
-            return Err(KlafsError::ApiError {
-                status_code: status.as_u16(),
-                message: Self::extract_error_message(&json),
-            });
-        }
-
-        Ok(())
-    }
-
-    fn extract_error_message(json: &serde_json::Value) -> String {
-        let keys = [
-            "errorMessage",
-            "ErrorMessage",
-            "message",
-            "Message",
-            "errorMessageHeader",
-            "ErrorMessageHeader",
-        ];
-
-        for key in keys {
-            if let Some(value) = json.get(key).and_then(|v| v.as_str())
-                && !value.is_empty()
-            {
-                return value.to_string();
-            }
-        }
-
-        "Unknown error".to_string()
-    }
-
-    fn has_auth_cookie(&self, headers: &reqwest::header::HeaderMap) -> bool {
-        let header_has_cookie = headers
-            .get_all(reqwest::header::SET_COOKIE)
-            .iter()
-            .any(|value| {
-                value
-                    .to_str()
-                    .map(|s| s.contains(AUTH_COOKIE_NAME))
-                    .unwrap_or(false)
-            });
-
-        if header_has_cookie {
-            return true;
-        }
-
-        let base_url: Url = self.base_url.parse().expect("Invalid base URL");
-        self.cookie_jar
-            .cookies(&base_url)
-            .and_then(|cookies| cookies.to_str().ok().map(|s| s.contains(AUTH_COOKIE_NAME)))
-            .unwrap_or(false)
+    fn auth_cookie(&self) -> Option<String> {
+        let cookies = self.cookie_jar.cookies(&self.base_url)?;
+        cookies
+            .to_str()
+            .ok()?
+            .split("; ")
+            .filter_map(|cookie| cookie.split_once('='))
+            .find(|(name, value)| *name == AUTH_COOKIE_NAME && !value.is_empty())
+            .map(|(_, value)| value.to_string())
     }
 
     /// Extract sauna information from the ChangeSettings HTML page
@@ -1200,6 +691,7 @@ impl KlafsClient {
                 .value()
                 .attr("data-sauna-id")
                 .or_else(|| row.value().attr("data-id"))
+                .filter(|id| Self::is_guid(id))
                 .map(|s| s.to_string());
 
             let id = id.or_else(|| {
@@ -1210,22 +702,22 @@ impl KlafsClient {
             let id = id.or_else(|| {
                 let input_selector = Selector::parse("input[type='hidden']").unwrap();
                 row.select(&input_selector)
-                    .find_map(|input| input.value().attr("value"))
-                    .and_then(|v| {
-                        if Self::is_guid(v) {
-                            Some(v.to_string())
-                        } else {
-                            None
-                        }
-                    })
+                    .filter_map(|input| input.value().attr("value"))
+                    .find(|value| Self::is_guid(value))
+                    .map(|value| value.to_string())
             });
 
-            let name = Self::extract_sauna_name(&row);
+            // Skipping a row could leave one sauna, which would then be auto-selected
+            let id = id.ok_or_else(Self::unreadable_sauna_list)?;
+            let name = Self::extract_sauna_name(&row).unwrap_or_else(|| id.clone());
 
-            if let (Some(id), Some(name)) = (id, name) {
-                debug!("Found sauna: {} ({})", name, id);
-                saunas.push(SaunaInfo { id, name });
-            }
+            debug!("Found sauna: {} ({})", name, id);
+            saunas.push(SaunaInfo { id, name });
+        }
+
+        let id_labels = Selector::parse("[id*='lblsaunaId']").unwrap();
+        if document.select(&id_labels).count() > saunas.len() {
+            return Err(Self::unreadable_sauna_list());
         }
 
         // Fallback: try alternative selectors
@@ -1256,8 +748,16 @@ impl KlafsClient {
         Ok(saunas)
     }
 
+    fn unreadable_sauna_list() -> KlafsError {
+        KlafsError::UnexpectedResponse {
+            message: "Could not read every sauna in the list. Klafs may have changed the page."
+                .to_string(),
+        }
+    }
+
     fn extract_sauna_name(row: &scraper::ElementRef) -> Option<String> {
         let label_selectors = [
+            "[id*='lbldeviceName']",
             "td.sauna-name",
             "td:first-child",
             ".sauna-label",
@@ -1289,11 +789,12 @@ impl KlafsClient {
     }
 
     fn is_guid(s: &str) -> bool {
-        uuid::Uuid::parse_str(s.trim()).is_ok()
+        // Also accepts notations without hyphens, which the server does not know
+        s.len() == 36 && uuid::Uuid::parse_str(s).is_ok()
     }
 
     /// Validate that a sauna ID is a valid UUID format
-    fn validate_sauna_id(sauna_id: &str) -> Result<()> {
+    pub fn validate_sauna_id(sauna_id: &str) -> Result<()> {
         if !Self::is_guid(sauna_id) {
             return Err(KlafsError::InvalidParameter {
                 message: format!(
@@ -1306,7 +807,7 @@ impl KlafsClient {
     }
 
     /// Validate PIN format (must be exactly 4 digits)
-    fn validate_pin(pin: &str) -> Result<()> {
+    pub fn validate_pin(pin: &str) -> Result<()> {
         if pin.len() != 4 || !pin.chars().all(|c| c.is_ascii_digit()) {
             return Err(KlafsError::InvalidParameter {
                 message: "PIN must be exactly 4 digits".to_string(),
@@ -1338,6 +839,11 @@ impl KlafsClient {
     fn validate_minute(minute: i32) -> Result<()> {
         validate_range!(minute, 0, 59, "Minute");
         Ok(())
+    }
+
+    fn validate_time((hour, minute): (i32, i32)) -> Result<()> {
+        Self::validate_hour(hour)?;
+        Self::validate_minute(minute)
     }
 
     fn extract_guid(text: &str) -> Option<String> {

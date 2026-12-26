@@ -1,4 +1,5 @@
 use anyhow::{Context, Result, bail};
+use klafs_api::{SaunaMode, SaunaSettings};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -59,6 +60,21 @@ impl Profile {
             mode: mode_lower,
             temperature,
             humidity,
+        })
+    }
+
+    /// The settings to send, validated again because the profiles file can be edited by hand
+    pub fn settings(&self) -> Result<SaunaSettings> {
+        let valid = Self::new(&self.mode, self.temperature, self.humidity)?;
+        Ok(SaunaSettings {
+            mode: Some(if valid.mode == "sanarium" {
+                SaunaMode::Sanarium
+            } else {
+                SaunaMode::Sauna
+            }),
+            temperature: Some(valid.temperature),
+            humidity_level: valid.humidity,
+            start_time: None,
         })
     }
 

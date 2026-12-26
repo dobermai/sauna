@@ -1,6 +1,8 @@
 //! Integration tests using wiremock for mock HTTP server
 
-use klafs_api::{ClientConfig, DebugConfig, KlafsClient, KlafsError, SaunaMode};
+use klafs_api::{
+    ClientConfig, DebugConfig, KlafsClient, KlafsError, OpStatus, SaunaMode, SaunaSettings,
+};
 use wiremock::matchers::{body_string_contains, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -157,7 +159,8 @@ mod status_tests {
 
         assert!(status.is_powered_on);
         assert!(status.sauna_selected);
-        assert_eq!(status.status_code, 1); // Heating up
+        assert_eq!(status.op_status, OpStatus::Heating);
+        assert_eq!(status.cabin_temperature(), Some(45));
         assert_eq!(status.remaining_bathing_hours, 1);
         assert_eq!(status.remaining_bathing_minutes, 30);
     }
@@ -186,7 +189,7 @@ mod status_tests {
         let client = create_test_client(&mock_server);
 
         let body = fixture("sauna_status.json")
-            .replace("\"loginRequired\": false", "\"loginRequired\": true");
+            .replace("\"LoginRequired\": false", "\"LoginRequired\": true");
 
         Mock::given(method("GET"))
             .and(path("/SaunaApp/GetData"))
@@ -687,11 +690,10 @@ mod control_tests {
         let result = client
             .configure(
                 "364cc9db-86f1-49d1-86cd-f6ef9b20a490",
-                Some(85),
-                None,
-                None,
-                None,
-                None,
+                &SaunaSettings {
+                    temperature: Some(85),
+                    ..Default::default()
+                },
             )
             .await;
 
@@ -716,11 +718,10 @@ mod control_tests {
         let result = client
             .configure(
                 "364cc9db-86f1-49d1-86cd-f6ef9b20a490",
-                None,
-                None,
-                None,
-                Some(18),
-                Some(30),
+                &SaunaSettings {
+                    start_time: Some((18, 30)),
+                    ..Default::default()
+                },
             )
             .await;
 
@@ -735,11 +736,7 @@ mod control_tests {
         let result = client
             .configure(
                 "364cc9db-86f1-49d1-86cd-f6ef9b20a490",
-                None,
-                None,
-                None,
-                None,
-                None,
+                &SaunaSettings::default(),
             )
             .await;
         assert!(matches!(result, Err(KlafsError::InvalidParameter { .. })));
@@ -849,5 +846,335 @@ mod debug_tests {
         // Verify second request (POST login)
         assert_eq!(traffic[1].method, "POST");
         assert!(traffic[1].url.contains("/Account/Login"));
+    }
+}
+
+/// How the client handles what the real server does, as opposed to what one would expect
+mod server_behaviour_tests {
+    use super::*;
+
+    const SAUNA_ID: &str = "364cc9db-86f1-49d1-86cd-f6ef9b20a490";
+
+    async fn server_answering(verb: &str, body: impl Into<String>) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method(verb))
+            .respond_with(ResponseTemplate::new(200).set_body_string(body.into()))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    async fn posted_paths(server: &MockServer) -> Vec<String> {
+        let requests = server.received_requests().await.unwrap();
+        requests
+            .iter()
+            .filter(|request| request.method.as_str() == "POST")
+            .map(|request| request.url.path().to_string())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn power_off_fails_unless_the_server_confirms_it() {
+        for body in [
+            r#"{"Success":false,"ErrorMessage":"Sauna nicht erreichbar"}"#.to_string(),
+            r#"{"LoginRequired":true}"#.to_string(),
+            fixture("login_page.html"),
+            "{}".to_string(),
+            String::new(),
+        ] {
+            let server = server_answering("POST", body.clone()).await;
+            let result = create_test_client(&server).power_off(SAUNA_ID).await;
+            assert!(result.is_err(), "{body:?} must not count as switched off");
+        }
+    }
+
+    #[tokio::test]
+    async fn every_command_reports_an_expired_session() {
+        let server = server_answering("POST", fixture("login_page.html")).await;
+        let client = create_test_client(&server);
+
+        for (command, result) in [
+            ("power_on", client.power_on(SAUNA_ID, "1234", None).await),
+            ("power_off", client.power_off(SAUNA_ID).await),
+            ("mode", client.set_mode(SAUNA_ID, SaunaMode::Sauna).await),
+            ("time", client.set_selected_time(SAUNA_ID, None).await),
+            ("light", client.set_light(SAUNA_ID, true, None).await),
+            ("sunset", client.set_sunset(SAUNA_ID, false, None).await),
+        ] {
+            assert!(
+                matches!(result, Err(KlafsError::SessionExpired)),
+                "{command}: {result:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn queries_report_an_expired_session() {
+        for body in [
+            r#"{"LoginRequired":true}"#.into(),
+            fixture("login_page.html"),
+        ] {
+            let server = server_answering("GET", body).await;
+            let result = create_test_client(&server).get_status(SAUNA_ID).await;
+            assert!(matches!(result, Err(KlafsError::SessionExpired)));
+        }
+
+        let server = server_answering("GET", fixture("login_page.html")).await;
+        let result = create_test_client(&server).list_saunas().await;
+        assert!(matches!(result, Err(KlafsError::SessionExpired)));
+    }
+
+    #[tokio::test]
+    async fn remote_start_without_safety_check_is_not_an_account_lock() {
+        let body =
+            r#"{"Success":false,"ErrorMessage":"Bitte Sicherheitskontrolle durchf&#252;hren"}"#;
+        let server = server_answering("POST", body).await;
+        let result = create_test_client(&server)
+            .power_on(SAUNA_ID, "1234", None)
+            .await;
+        let Err(KlafsError::SafetyCheckRequired { message }) = result else {
+            panic!("expected SafetyCheckRequired, got {result:?}");
+        };
+        assert_eq!(message, "Bitte Sicherheitskontrolle durchführen");
+    }
+
+    #[tokio::test]
+    async fn status_tolerates_unknown_and_missing_values() {
+        let body = fixture("sauna_status.json")
+            .replace("\"opStatus\": 0", "\"opStatus\": 4")
+            .replace("\"ErrorMessage\": \"\"", "\"ErrorMessage\": null")
+            .replace("\"currentTemperature\": 22", "\"currentTemperature\": 141");
+        let server = server_answering("GET", body).await;
+        let status = create_test_client(&server)
+            .get_status(SAUNA_ID)
+            .await
+            .unwrap();
+
+        assert_eq!(status.op_status, OpStatus::Unknown(4));
+        assert_eq!(status.cabin_temperature(), None);
+        assert_eq!(serde_json::to_value(&status).unwrap()["opStatus"], 4);
+    }
+
+    #[tokio::test]
+    async fn status_of_another_sauna_is_an_error() {
+        let server = server_answering("GET", fixture("sauna_status.json")).await;
+        let result = create_test_client(&server)
+            .get_status("a1b2c3d4-e5f6-7890-abcd-ef1234567890")
+            .await;
+        assert!(matches!(result, Err(KlafsError::UnexpectedResponse { .. })));
+    }
+
+    #[tokio::test]
+    async fn incomplete_sauna_list_is_an_error() {
+        let page = fixture("saunas_list.html");
+        let id_cell = r#"<label id="lblsaunaId">a1b2c3d4-e5f6-7890-abcd-ef1234567890</label>"#;
+        let (first_row, second_row) = page.rsplit_once("iw-sauna-webgrid-row-style").unwrap();
+
+        for (case, body) in [
+            ("row without an ID", page.replace(id_cell, "")),
+            (
+                "row with another style",
+                format!("{first_row}other-row-style{second_row}"),
+            ),
+        ] {
+            assert_ne!(body, page);
+            let server = server_answering("GET", body).await;
+            let result = create_test_client(&server).list_saunas().await;
+            assert!(
+                matches!(result, Err(KlafsError::UnexpectedResponse { .. })),
+                "{case}: {result:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_configuration_changes_nothing() {
+        let settings = |mode, temperature, humidity_level| SaunaSettings {
+            mode,
+            temperature: Some(temperature),
+            humidity_level,
+            start_time: None,
+        };
+        for (status, settings) in [
+            ("sauna_status_sauna_mode.json", settings(None, 85, Some(5))),
+            ("sauna_status.json", settings(None, 85, None)),
+            (
+                "sauna_status_sauna_mode.json",
+                settings(Some(SaunaMode::Sanarium), 85, None),
+            ),
+        ] {
+            let server = server_answering("GET", fixture(status)).await;
+            let result = create_test_client(&server)
+                .configure(SAUNA_ID, &settings)
+                .await;
+            assert!(matches!(result, Err(KlafsError::InvalidParameter { .. })));
+            assert!(posted_paths(&server).await.is_empty(), "{settings:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn configuration_sets_the_mode_first_and_stops_at_a_failure() {
+        let settings = SaunaSettings {
+            mode: Some(SaunaMode::Sanarium),
+            temperature: Some(60),
+            humidity_level: Some(5),
+            start_time: None,
+        };
+
+        let server = server_answering("POST", fixture("power_success.json")).await;
+        let client = create_test_client(&server);
+        client.configure(SAUNA_ID, &settings).await.unwrap();
+        assert_eq!(
+            posted_paths(&server).await,
+            [
+                "/SaunaApp/SetMode",
+                "/SaunaApp/ChangeTemperature",
+                "/SaunaApp/ChangeHumLevel"
+            ]
+        );
+
+        let server = server_answering("POST", r#"{"Success":false}"#).await;
+        let client = create_test_client(&server);
+        assert!(client.configure(SAUNA_ID, &settings).await.is_err());
+        assert_eq!(posted_paths(&server).await, ["/SaunaApp/SetMode"]);
+    }
+
+    /// Server that accepts the first login and answers later ones with `second`
+    async fn server_with_second_login(second: ResponseTemplate) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(fixture("login_page.html")))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(fixture("login_success.html"))
+                    .insert_header("Set-Cookie", ".ASPXAUTH=first; path=/"),
+            )
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(second)
+            .mount(&server)
+            .await;
+        server
+    }
+
+    #[tokio::test]
+    async fn cookie_from_an_earlier_login_does_not_count() {
+        let server = server_with_second_login(ResponseTemplate::new(200)).await;
+        let client = create_test_client(&server);
+        client.login("first", "password").await.unwrap();
+        let result = client.login("second", "password").await;
+        assert!(matches!(
+            result,
+            Err(KlafsError::AuthenticationFailed { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn anonymous_cookie_is_not_a_login() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(fixture("login_page.html"))
+                    .insert_header("Set-Cookie", "ASP.NET_SessionId=anonymous; path=/"),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(fixture("login_failed.html")))
+            .mount(&server)
+            .await;
+
+        let client = create_test_client(&server);
+        let result = client.login("user", "wrong").await;
+        let Err(KlafsError::AuthenticationFailed { message }) = result else {
+            panic!("expected AuthenticationFailed, got {result:?}");
+        };
+        assert_eq!(message, "Benutzername oder Passwort ist ungültig.");
+        assert!(!client.is_logged_in());
+    }
+
+    #[test]
+    fn invalid_base_url_is_an_error() {
+        let result = KlafsClient::with_config(ClientConfig::for_testing("not a url"));
+        assert!(matches!(result, Err(KlafsError::InvalidParameter { .. })));
+    }
+
+    fn log_file(name: &str) -> std::path::PathBuf {
+        let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+        let _ = std::fs::remove_file(&path);
+        path
+    }
+
+    #[tokio::test]
+    async fn nothing_is_recorded_while_debugging_is_disabled() {
+        let server = server_answering("GET", fixture("sauna_status.json")).await;
+        let path = log_file("disabled.log");
+        let client = KlafsClient::with_config(ClientConfig {
+            base_url: server.uri(),
+            debug: DebugConfig::default().with_log_file(path.clone()),
+            timeout_secs: 5,
+        })
+        .unwrap();
+        client.disable_debug();
+        client.get_status(SAUNA_ID).await.unwrap();
+
+        assert!(client.debugger().get_traffic().await.is_empty());
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn log_file_is_private_and_holds_no_secrets() {
+        let server = server_with_second_login(ResponseTemplate::new(500)).await;
+        let path = log_file("secrets.log");
+        let client = KlafsClient::with_config(ClientConfig {
+            base_url: server.uri(),
+            debug: DebugConfig::enabled().with_log_file(path.clone()),
+            timeout_secs: 5,
+        })
+        .unwrap();
+        client.login("user", "my-password").await.unwrap();
+        let _ = client.power_on(SAUNA_ID, "9876", None).await;
+
+        let log = std::fs::read_to_string(&path).unwrap();
+        assert!(log.contains("/SaunaApp/StartCabin"));
+        for secret in [
+            "my-password",
+            "9876",
+            "ASPXAUTH=first",
+            "test-csrf-token-12345",
+            "new-csrf-token-67890",
+        ] {
+            assert!(!log.contains(secret), "{secret} is in the log:\n{log}");
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+    }
+
+    #[tokio::test]
+    async fn network_errors_are_written_to_the_log_file() {
+        let path = log_file("network.log");
+        let client = KlafsClient::with_config(ClientConfig {
+            // Nothing listens on this port
+            base_url: "http://127.0.0.1:1".to_string(),
+            debug: DebugConfig::enabled().with_log_file(path.clone()),
+            timeout_secs: 5,
+        })
+        .unwrap();
+
+        assert!(client.get_status(SAUNA_ID).await.is_err());
+        let traffic = client.debugger().get_traffic().await;
+        assert!(traffic[0].error.is_some());
+        assert!(path.exists());
     }
 }

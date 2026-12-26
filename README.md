@@ -17,7 +17,7 @@
 
 <p align="center">
   <a href="#license"><img src="https://img.shields.io/badge/license-MIT%2FApache--2.0-blue.svg" alt="License: MIT/Apache-2.0"></a>
-  <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/rust-1.70%2B-orange.svg" alt="Rust: 1.70+"></a>
+  <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/rust-1.101%2B-orange.svg" alt="Rust: 1.101+"></a>
   <a href="#"><img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey.svg" alt="Platform"></a>
 </p>
 
@@ -99,12 +99,14 @@ This project has been developed and tested on **macOS**. It should work on **Lin
 # Enable verbose logging
 sauna --verbose <command>
 
-# Enable HTTP debug logging (writes to file)
+# Write all HTTP traffic to klafs-debug.log in the current directory
 sauna --debug <command>
 
-# Save debug output to a file (used with --debug)
-sauna --debug-file debug.log <command>
+# Write it to another file
+sauna --debug --debug-file debug.log <command>
 ```
+
+The log leaves out passwords, PINs, cookies and tokens. It does contain your username and sauna ID.
 
 ### Login
 
@@ -121,6 +123,10 @@ sauna login --username your_username --password your_password
 > **Important**: Use your KLAFS **username**, not your email address. This is the same username you use on the KLAFS web portal.
 
 > **Warning**: Klafs locks accounts after 3 failed login attempts!
+
+Every command logs in with the stored password. If Klafs rejects it, for example after you changed it, the CLI does not send it again until you run `sauna login`.
+
+`sauna logout` removes the stored password and the PIN of the default sauna.
 
 ### Discover Saunas
 
@@ -215,7 +221,8 @@ Sauna Status
 ### Power Control
 
 ```bash
-# Power on immediately (requires PIN; uses stored PIN if not provided)
+# Power on (requires PIN; uses stored PIN if not provided)
+# If a start time is already set on the sauna, it starts then, otherwise immediately
 sauna power-on
 
 # Schedule power on for a specific time
@@ -227,6 +234,10 @@ sauna power-on --pin 1234
 # Power off
 sauna power-off
 ```
+
+Klafs refuses a remote start until someone has done the safety check of the cabin at the sauna. The CLI then shows `Safety check required`.
+
+If `power-off` reports an error, the sauna may still be heating. Check it.
 
 ### Temperature and Mode
 
@@ -276,29 +287,34 @@ sauna profile show hot
 # Apply a profile (sets mode, temperature, humidity)
 sauna profile apply hot
 
-# Apply and start the sauna
+# Apply and start the sauna immediately, even if a start time is set
 sauna profile apply hot --start
 
 # Delete a profile
 sauna profile delete hot
 ```
 
-Profiles are stored locally in `~/.config/klafs/profiles.toml`.
+Profiles are stored locally in `profiles.toml`, next to the `config.toml` that `sauna config --show` prints:
+
+| Platform | Directory |
+|----------|-----------|
+| macOS | `~/Library/Application Support/com.klafs.klafs/` |
+| Linux | `~/.config/klafs/` |
+| Windows | `%APPDATA%\klafs\klafs\config\` |
 
 ### Configure Multiple Settings
 
 Set multiple parameters in one command:
 
 ```bash
-# Set temperature and humidity (current mode)
-sauna configure --temp 85 --humidity 5
-
-# Set temperature and schedule
+# Sauna mode: set temperature and start time
 sauna configure --temp 85 --time 18:30
 
-# Set all at once
-sauna configure --temp 85 --humidity 5 --time 18:30
+# Sanarium mode: set temperature, humidity and start time
+sauna configure --temp 60 --humidity 5 --time 18:30
 ```
+
+The values are checked against the current mode first. If one is invalid, nothing is changed.
 
 ### Light Control
 
@@ -322,7 +338,7 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-klafs-api = "0.1"
+klafs-api = "0.2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 ```
 
@@ -343,7 +359,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     println!("Connected: {}", status.is_connected);
     println!("Powered On: {}", status.is_powered_on);
-    println!("Current Temperature: {}°C", status.current_temperature);
+    if let Some(temperature) = status.cabin_temperature() {
+        println!("Current Temperature: {}°C", temperature);
+    }
     println!("Target Temperature: {}°C", status.target_temperature());
 
     if let Some(mode) = status.current_mode() {
@@ -381,6 +399,16 @@ Base URL: `https://sauna-app-19.klafs.com`
 | Sauna | 1 | 10-100°C |
 | Sanarium | 2 | 40-75°C |
 
+### Responses
+
+The server reports most failures with HTTP 200. A command has only worked if the response contains `"Success": true`.
+
+| Response | Meaning |
+|----------|---------|
+| `"Success": false` | Rejected; `ErrorMessage` has the reason, HTML-encoded |
+| `"LoginRequired": true`, or the HTML login page | Session expired |
+| `"currentTemperature": 141` | No reading, the sauna is off |
+
 ### Operation Status Codes (opStatus)
 
 | Code | Meaning |
@@ -401,7 +429,8 @@ sauna/
 │   │   ├── client.rs       # HTTP client
 │   │   ├── debug.rs        # HTTP traffic debugging
 │   │   ├── error.rs        # Error types
-│   │   └── models.rs       # Data models
+│   │   ├── models.rs       # Data models
+│   │   └── response.rs     # Interpretation of server responses
 │   └── tests/
 │       ├── fixtures/       # Test fixtures (HTML, JSON)
 │       └── integration_tests.rs
@@ -416,6 +445,8 @@ sauna/
 
 - Credentials are stored in your system's secure keyring (macOS Keychain, Windows Credential Manager, or Linux Secret Service)
 - The PIN for power control is also stored securely in the keyring
+- Linux needs a running Secret Service, such as GNOME Keyring or KWallet. Version 0.1 used the kernel keyring instead, so log in and store the PIN again after updating
+- Passwords and PINs given as arguments can end up in your shell history. `sauna login` prompts for the password if you leave it out
 - Session cookies are managed in-memory and not persisted to disk
 - **Klafs locks accounts after 3 failed login attempts** - be careful with automated scripts
 

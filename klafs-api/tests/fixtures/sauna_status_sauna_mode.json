@@ -36,8 +36,8 @@
   "colorLightColor": 2,
   "sunsetIsOn": false,
   "sunsetBrightness": 0,
-  "loginRequired": false,
-  "success": true,
-  "errorMessage": "",
-  "errorMessageHeader": ""
+  "LoginRequired": false,
+  "Success": true,
+  "ErrorMessage": "",
+  "ErrorMessageHeader": "Fehler"
 }

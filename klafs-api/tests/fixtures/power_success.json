@@ -1,4 +1,5 @@
 {
-  "success": true,
-  "message": "Command executed successfully"
+  "Success": true,
+  "ErrorMessage": "",
+  "ErrorMessageHeader": "Fehler"
 }

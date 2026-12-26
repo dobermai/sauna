@@ -3,12 +3,19 @@
 //! This module provides utilities for capturing and logging HTTP request/response
 //! traffic for debugging purposes.
 
-use std::path::PathBuf;
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 use tokio::sync::RwLock;
 use tracing::{debug, trace};
+
+/// Number of requests kept in memory; older ones are dropped
+const MAX_ENTRIES: usize = 1000;
+
+/// Longest response body written to the log, in bytes
+const MAX_LOGGED_BODY: usize = 500_000;
 
 /// Configuration for debug logging
 #[derive(Debug, Clone)]
@@ -67,7 +74,7 @@ impl DebugConfig {
 pub struct HttpDebugger {
     config: DebugConfig,
     enabled: AtomicBool,
-    log_buffer: Arc<RwLock<Vec<TrafficEntry>>>,
+    log_buffer: Arc<RwLock<VecDeque<TrafficEntry>>>,
 }
 
 /// A single HTTP traffic entry
@@ -163,8 +170,8 @@ impl TrafficEntry {
                 }
             } else {
                 // Only truncate extremely long HTML responses (>500KB)
-                if body.len() > 500000 {
-                    output.push_str(&body[..500000]);
+                if body.len() > MAX_LOGGED_BODY {
+                    output.push_str(&body[..body.floor_char_boundary(MAX_LOGGED_BODY)]);
                     output.push_str(&format!("\n... [truncated, {} bytes total]", body.len()));
                 } else {
                     output.push_str(body);
@@ -201,7 +208,7 @@ impl HttpDebugger {
         Self {
             config,
             enabled: AtomicBool::new(enabled),
-            log_buffer: Arc::new(RwLock::new(Vec::new())),
+            log_buffer: Arc::new(RwLock::new(VecDeque::new())),
         }
     }
 
@@ -221,6 +228,8 @@ impl HttpDebugger {
     }
 
     /// Log a request (before sending)
+    ///
+    /// Records nothing while debugging is disabled.
     pub async fn log_request(
         &self,
         method: &str,
@@ -229,43 +238,27 @@ impl HttpDebugger {
         body: Option<&str>,
     ) -> String {
         let mut entry = TrafficEntry::new(method, url);
-
-        // Capture headers
-        for (key, value) in headers.iter() {
-            let value_str = value.to_str().unwrap_or("<binary>").to_string();
-            let value_str = if self.config.redact_sensitive {
-                self.redact_header(key.as_str(), &value_str)
-            } else {
-                value_str
-            };
-            entry.request_headers.push((key.to_string(), value_str));
-        }
-
-        // Capture body
-        if self.config.log_bodies
-            && let Some(body) = body
-        {
-            entry.request_body = Some(if self.config.redact_sensitive {
-                self.redact_body(body)
-            } else {
-                body.to_string()
-            });
-        }
-
         let request_id = entry.request_id.clone();
-
-        if self.is_enabled() {
-            debug!(
-                request_id = %entry.request_id,
-                method = %entry.method,
-                url = %entry.url,
-                "HTTP Request"
-            );
-            trace!("Request details:\n{}", entry.format());
+        if !self.is_enabled() {
+            return request_id;
         }
 
-        // Store in buffer
-        self.log_buffer.write().await.push(entry);
+        entry.request_headers = self.capture_headers(headers);
+        entry.request_body = self.capture_body(body);
+
+        debug!(
+            request_id = %entry.request_id,
+            method = %entry.method,
+            url = %entry.url,
+            "HTTP Request"
+        );
+        trace!("Request details:\n{}", entry.format());
+
+        let mut buffer = self.log_buffer.write().await;
+        if buffer.len() == MAX_ENTRIES {
+            buffer.pop_front();
+        }
+        buffer.push_back(entry);
 
         request_id
     }
@@ -279,73 +272,80 @@ impl HttpDebugger {
         body: Option<&str>,
         duration_ms: u64,
     ) {
-        let mut buffer = self.log_buffer.write().await;
-
-        if let Some(entry) = buffer.iter_mut().find(|e| e.request_id == request_id) {
+        self.complete(request_id, |entry| {
             entry.response_status = Some(status);
             entry.duration_ms = Some(duration_ms);
+            entry.response_headers = self.capture_headers(headers);
+            entry.response_body = self.capture_body(body);
+            debug!(
+                request_id = %request_id,
+                status = status,
+                duration_ms = duration_ms,
+                "HTTP Response"
+            );
+        })
+        .await;
+    }
 
-            // Capture response headers (with redaction if enabled)
-            for (key, value) in headers.iter() {
-                let value_str = value.to_str().unwrap_or("<binary>").to_string();
-                let value_str = if self.config.redact_sensitive {
-                    self.redact_header(key.as_str(), &value_str)
-                } else {
-                    value_str
-                };
-                entry.response_headers.push((key.to_string(), value_str));
-            }
+    /// Log a request that got no response
+    pub async fn log_error(&self, request_id: &str, error: &str) {
+        self.complete(request_id, |entry| {
+            entry.error = Some(error.to_string());
+            debug!(request_id = %request_id, error = %error, "HTTP Error");
+        })
+        .await;
+    }
 
-            // Capture response body (with redaction if enabled)
-            if self.config.log_bodies
-                && let Some(body) = body
-            {
-                entry.response_body = Some(if self.config.redact_sensitive {
-                    self.redact_body(body)
-                } else {
-                    body.to_string()
-                });
-            }
+    /// Record the outcome of a request and write it to the log file
+    async fn complete(&self, request_id: &str, update: impl FnOnce(&mut TrafficEntry)) {
+        if !self.is_enabled() {
+            return;
+        }
+        // Release the buffer before the file is written, so a slow disk delays no other request
+        let formatted = {
+            let mut buffer = self.log_buffer.write().await;
+            let Some(entry) = buffer.iter_mut().rev().find(|e| e.request_id == request_id) else {
+                return;
+            };
+            update(entry);
+            entry.format()
+        };
+        trace!("Request completed:\n{}", formatted);
 
-            if self.is_enabled() {
-                debug!(
-                    request_id = %request_id,
-                    status = status,
-                    duration_ms = duration_ms,
-                    "HTTP Response"
-                );
-                trace!("Response details:\n{}", entry.format());
-            }
-
-            // Write to file if configured
-            if let Some(ref path) = self.config.log_file
-                && let Err(e) = self.write_to_file(path, &entry.format()).await
-            {
-                tracing::warn!("Failed to write debug log to file: {}", e);
-            }
+        if let Some(ref path) = self.config.log_file
+            && let Err(e) = self.write_to_file(path, &formatted).await
+        {
+            tracing::warn!("Failed to write debug log to file: {}", e);
         }
     }
 
-    /// Log an error
-    pub async fn log_error(&self, request_id: &str, error: &str) {
-        let mut buffer = self.log_buffer.write().await;
+    fn capture_headers(&self, headers: &reqwest::header::HeaderMap) -> Vec<(String, String)> {
+        headers
+            .iter()
+            .map(|(key, value)| {
+                let value = value.to_str().unwrap_or("<binary>");
+                let value = if self.config.redact_sensitive {
+                    self.redact_header(key.as_str(), value)
+                } else {
+                    value.to_string()
+                };
+                (key.to_string(), value)
+            })
+            .collect()
+    }
 
-        if let Some(entry) = buffer.iter_mut().find(|e| e.request_id == request_id) {
-            entry.error = Some(error.to_string());
-
-            if self.is_enabled() {
-                debug!(
-                    request_id = %request_id,
-                    error = %error,
-                    "HTTP Error"
-                );
-            }
-        }
+    fn capture_body(&self, body: Option<&str>) -> Option<String> {
+        let body = body.filter(|_| self.config.log_bodies)?;
+        Some(if self.config.redact_sensitive {
+            self.redact_body(body)
+        } else {
+            body.to_string()
+        })
     }
 
     /// Get all captured traffic entries
     pub async fn get_traffic(&self) -> Vec<TrafficEntry> {
-        self.log_buffer.read().await.clone()
+        self.log_buffer.read().await.iter().cloned().collect()
     }
 
     /// Clear the traffic buffer
@@ -366,43 +366,46 @@ impl HttpDebugger {
     /// Redact sensitive header values
     fn redact_header(&self, key: &str, value: &str) -> String {
         let key_lower = key.to_lowercase();
-        if key_lower.contains("authorization")
-            || key_lower.contains("cookie")
-            || key_lower.contains("token")
-            || key_lower.contains("auth")
-        {
-            if value.len() > 10 {
-                format!("{}...REDACTED", &value[..5])
-            } else {
-                "REDACTED".to_string()
-            }
-        } else {
-            value.to_string()
-        }
+        let is_sensitive = ["auth", "cookie", "token"]
+            .iter()
+            .any(|word| key_lower.contains(word));
+        if is_sensitive { "REDACTED" } else { value }.to_string()
     }
 
     /// Redact sensitive body content
     fn redact_body(&self, body: &str) -> String {
-        // Try to parse as form data or JSON and redact password fields
-        if body.contains("Password=") {
+        if let Ok(mut json) = serde_json::from_str::<serde_json::Value>(body) {
+            Self::redact_json_passwords(&mut json);
+            json.to_string()
+        } else if body.trim_start().starts_with('<') {
+            Self::redact_html_tokens(body)
+        } else {
             // Form-encoded
             body.split('&')
-                .map(|pair| {
-                    if pair.to_lowercase().starts_with("password=") {
-                        "Password=REDACTED"
-                    } else {
-                        pair
-                    }
+                .map(|pair| match pair.split_once('=') {
+                    Some((key, _)) if Self::is_sensitive_field(key) => format!("{key}=REDACTED"),
+                    _ => pair.to_string(),
                 })
                 .collect::<Vec<_>>()
                 .join("&")
-        } else if let Ok(mut json) = serde_json::from_str::<serde_json::Value>(body) {
-            // JSON
-            Self::redact_json_passwords(&mut json);
-            serde_json::to_string(&json).unwrap_or_else(|_| body.to_string())
-        } else {
-            body.to_string()
         }
+    }
+
+    fn is_sensitive_field(name: &str) -> bool {
+        let name = name.to_lowercase();
+        name == "pin"
+            || ["password", "secret", "token"]
+                .iter()
+                .any(|word| name.contains(word))
+    }
+
+    /// Redact the anti-forgery token, which is a hidden form field
+    fn redact_html_tokens(html: &str) -> String {
+        let tag =
+            regex_lite::Regex::new(r"(?i)<(?:input|meta)\b[^>]*requestverificationtoken[^>]*>")
+                .expect("valid regex");
+        tag.replace_all(html, "<!-- verification token REDACTED -->")
+            .into_owned()
     }
 
     /// Recursively redact password fields in JSON
@@ -410,12 +413,7 @@ impl HttpDebugger {
         match value {
             serde_json::Value::Object(map) => {
                 for (key, val) in map.iter_mut() {
-                    let key_lower = key.to_lowercase();
-                    if key_lower.contains("password")
-                        || key_lower.contains("secret")
-                        || key_lower.contains("token")
-                        || key_lower == "pin"
-                    {
+                    if Self::is_sensitive_field(key) {
                         *val = serde_json::Value::String("REDACTED".to_string());
                     } else {
                         Self::redact_json_passwords(val);
@@ -431,17 +429,17 @@ impl HttpDebugger {
         }
     }
 
-    /// Write to log file
-    async fn write_to_file(&self, path: &PathBuf, content: &str) -> std::io::Result<()> {
+    /// Append to the log file, which only the current user can read
+    async fn write_to_file(&self, path: &Path, content: &str) -> std::io::Result<()> {
         use tokio::io::AsyncWriteExt;
-        let mut file = tokio::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-            .await?;
-        file.write_all(content.as_bytes()).await?;
-        file.write_all(b"\n").await?;
-        Ok(())
+        let mut options = tokio::fs::OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+
+        let mut file = options.open(path).await?;
+        file.write_all(format!("{content}\n").as_bytes()).await?;
+        file.flush().await
     }
 }
 
@@ -475,6 +473,28 @@ mod tests {
         let redacted = debugger.redact_body(body);
         assert!(redacted.contains("Password=REDACTED"));
         assert!(redacted.contains("UserName=test@example.com"));
+    }
+
+    #[test]
+    fn test_redact_verification_token() {
+        let debugger = HttpDebugger::new(DebugConfig::enabled());
+        let form = debugger.redact_body("Password=a&__RequestVerificationToken=form-token");
+        assert_eq!(
+            form,
+            "Password=REDACTED&__RequestVerificationToken=REDACTED"
+        );
+
+        let html = r#"<form><input name="__RequestVerificationToken" type="hidden" value="page-token" /><b>Hi</b></form>"#;
+        let redacted = debugger.redact_body(html);
+        assert!(!redacted.contains("page-token"));
+        assert!(redacted.contains("<b>Hi</b>"));
+    }
+
+    #[test]
+    fn test_long_body_is_cut_at_a_character() {
+        let mut entry = TrafficEntry::new("GET", "http://localhost");
+        entry.response_body = Some(format!("a{}", "ü".repeat(MAX_LOGGED_BODY)));
+        assert!(entry.format().contains("[truncated"));
     }
 
     #[test]
