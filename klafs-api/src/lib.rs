@@ -21,14 +21,16 @@
 //! async fn main() -> Result<(), Box<dyn std::error::Error>> {
 //!     // Create client and authenticate
 //!     let client = KlafsClient::new()?;
-//!     client.login("user@example.com", "password").await?;
+//!     client.login("your_username", "password").await?;
 //!
 //!     // Get sauna status
 //!     let status = client.get_status("your-sauna-uuid").await?;
 //!
 //!     println!("Connected: {}", status.is_connected);
 //!     println!("Powered On: {}", status.is_powered_on);
-//!     println!("Current Temperature: {}°C", status.current_temperature);
+//!     if let Some(temperature) = status.cabin_temperature() {
+//!         println!("Current Temperature: {}°C", temperature);
+//!     }
 //!     println!("Target Temperature: {}°C", status.target_temperature());
 //!
 //!     if let Some(mode) = status.current_mode() {
@@ -68,8 +70,11 @@ mod client;
 pub mod debug;
 mod error;
 mod models;
+mod response;
 
 pub use client::{ClientConfig, DEFAULT_BASE_URL, KlafsClient};
 pub use debug::DebugConfig;
 pub use error::{KlafsError, Result};
-pub use models::{LightType, OpStatus, SaunaInfo, SaunaMode, SaunaStatus, StatusCode};
+pub use models::{
+    LightType, OpStatus, SaunaInfo, SaunaMode, SaunaSettings, SaunaStatus, StatusCode,
+};

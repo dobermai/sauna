@@ -2,6 +2,7 @@ use thiserror::Error;
 
 /// Errors that can occur when interacting with the Klafs API
 #[derive(Error, Debug)]
+#[non_exhaustive]
 pub enum KlafsError {
     /// Authentication failed (wrong credentials or account locked)
     #[error("Authentication failed: {message}")]
@@ -20,6 +21,12 @@ pub enum KlafsError {
     /// Invalid PIN for power control
     #[error("Invalid PIN provided")]
     InvalidPin,
+
+    /// The cabin has not been checked since the last session, so a remote start is refused
+    #[error(
+        "Safety check required: check the cabin and confirm it at the sauna before starting it remotely. Klafs says: {message}"
+    )]
+    SafetyCheckRequired { message: String },
 
     /// Sauna not found
     #[error("Sauna with ID {sauna_id} not found")]

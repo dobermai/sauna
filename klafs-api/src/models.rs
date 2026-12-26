@@ -1,5 +1,7 @@
-use serde::{Deserialize, Serialize};
-use serde_repr::{Deserialize_repr, Serialize_repr};
+use serde::{Deserialize, Deserializer, Serialize};
+
+/// Value the server sends as the current temperature while the sauna is off
+const NO_TEMPERATURE_READING: i32 = 141;
 
 /// Information about a registered sauna
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -51,6 +53,22 @@ impl std::fmt::Display for SaunaMode {
     }
 }
 
+/// Settings to change with [`KlafsClient::configure`](crate::KlafsClient::configure)
+///
+/// `None` leaves a setting as it is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SaunaSettings {
+    /// Operating mode
+    pub mode: Option<SaunaMode>,
+    /// Target temperature in °C for `mode`, or else the current mode
+    /// (Sauna 10-100, Sanarium 40-75)
+    pub temperature: Option<i32>,
+    /// Humidity level, Sanarium mode only (1-10)
+    pub humidity_level: Option<i32>,
+    /// Scheduled start as (hour, minute)
+    pub start_time: Option<(i32, i32)>,
+}
+
 /// Status code returned by the API
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatusCode {
@@ -91,17 +109,43 @@ impl std::fmt::Display for StatusCode {
 }
 
 /// Operational status of the sauna (from opStatus field)
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize_repr, Deserialize_repr)]
-#[repr(i32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "i32", into = "i32")]
 pub enum OpStatus {
     /// Sauna is off
-    Off = 0,
+    Off,
     /// Sauna is scheduled, waiting for start time
-    Scheduled = 1,
+    Scheduled,
     /// Sauna is heating up
-    Heating = 2,
+    Heating,
     /// Sauna is ready for use
-    Ready = 3,
+    Ready,
+    /// A status this library does not know
+    Unknown(i32),
+}
+
+impl From<i32> for OpStatus {
+    fn from(value: i32) -> Self {
+        match value {
+            0 => OpStatus::Off,
+            1 => OpStatus::Scheduled,
+            2 => OpStatus::Heating,
+            3 => OpStatus::Ready,
+            other => OpStatus::Unknown(other),
+        }
+    }
+}
+
+impl From<OpStatus> for i32 {
+    fn from(status: OpStatus) -> Self {
+        match status {
+            OpStatus::Off => 0,
+            OpStatus::Scheduled => 1,
+            OpStatus::Heating => 2,
+            OpStatus::Ready => 3,
+            OpStatus::Unknown(other) => other,
+        }
+    }
 }
 
 impl std::fmt::Display for OpStatus {
@@ -111,6 +155,7 @@ impl std::fmt::Display for OpStatus {
             OpStatus::Scheduled => write!(f, "Scheduled"),
             OpStatus::Heating => write!(f, "Heating"),
             OpStatus::Ready => write!(f, "Ready"),
+            OpStatus::Unknown(code) => write!(f, "Unknown ({})", code),
         }
     }
 }
@@ -161,7 +206,9 @@ pub struct SaunaStatus {
     /// Whether the sauna is ready for use (reached target temperature)
     pub is_ready_for_use: bool,
 
-    /// Current measured temperature in °C
+    /// Current measured temperature in °C, as sent by the server
+    ///
+    /// This is 141 while the sauna is off. Use [`SaunaStatus::cabin_temperature`] instead.
     pub current_temperature: i32,
 
     /// Current measured humidity percentage
@@ -230,21 +277,30 @@ pub struct SaunaStatus {
     /// Sunset brightness
     pub sunset_brightness: i32,
 
+    // The server sends the fields below in PascalCase, unlike all others
     /// Whether login is required
-    #[serde(default)]
+    #[serde(default, alias = "LoginRequired")]
     pub login_required: bool,
 
     /// Whether request was successful
-    #[serde(default = "default_true")]
+    #[serde(default = "default_true", alias = "Success")]
     pub success: bool,
 
     /// Error message if any
-    #[serde(default)]
+    #[serde(default, alias = "ErrorMessage", deserialize_with = "null_as_empty")]
     pub error_message: String,
 
-    /// Error message header
-    #[serde(default)]
+    /// Error message header, which the server also sends on success
+    #[serde(
+        default,
+        alias = "ErrorMessageHeader",
+        deserialize_with = "null_as_empty"
+    )]
     pub error_message_header: String,
+}
+
+fn null_as_empty<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
 }
 
 fn default_true() -> bool {
@@ -265,6 +321,11 @@ impl SaunaStatus {
         }
     }
 
+    /// Get the measured cabin temperature in °C, or `None` while there is no reading
+    pub fn cabin_temperature(&self) -> Option<i32> {
+        (self.current_temperature != NO_TEMPERATURE_READING).then_some(self.current_temperature)
+    }
+
     /// Get the target temperature for the currently selected mode
     pub fn target_temperature(&self) -> i32 {
         if self.sauna_selected {
@@ -279,6 +340,10 @@ impl SaunaStatus {
     }
 
     /// Get the status code as an enum
+    #[deprecated(
+        since = "0.2.0",
+        note = "the server's statusCode does not follow the state of the sauna; use `op_status`"
+    )]
     pub fn status(&self) -> StatusCode {
         StatusCode::from(self.status_code)
     }
@@ -300,6 +365,12 @@ pub(crate) struct PowerControlRequest {
     pub time_selected: bool,
     pub sel_hour: i32,
     pub sel_min: i32,
+}
+
+/// Request body for StopCabin endpoint
+#[derive(Debug, Serialize)]
+pub(crate) struct StopCabinRequest {
+    pub id: String,
 }
 
 /// Request body for setting temperature

@@ -6,9 +6,8 @@
 <body>
     <form action="/Account/Login" method="post">
         <input name="__RequestVerificationToken" type="hidden" value="test-csrf-token-12345" />
-        <div class="validation-summary-errors">
-            <span>Invalid login attempt. Ungültige Anmeldung.</span>
-        </div>
+        <div class="validation-summary-errors" data-valmsg-summary="true"><ul><li>Benutzername oder Passwort ist ung&#252;ltig.</li>
+</ul></div>
         <input type="text" name="UserName" />
         <input type="password" name="Password" />
         <button type="submit">Login</button>

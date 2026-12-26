@@ -1,4 +1,5 @@
 {
-  "success": false,
-  "message": "PIN invalid. Please check your PIN and try again."
+  "Success": false,
+  "ErrorMessage": "Die PIN ist ung&#252;ltig.",
+  "ErrorMessageHeader": "Fehler"
 }
